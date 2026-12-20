@@ -133,8 +133,9 @@ ZONE 1  ORCHESTRATION (exactly one logical loop)
                       ─▶ scan trigger predicates ─▶ emit deduplicated signals
                                 │
 ZONE 2  QUEUE & STATE MACHINE   ▼
-        event_queue (idempotency_key UNIQUE, payload, status, attempts,
-                     scheduled_for, locked_at, last_error, correlation_id)
+        event_queue (partial-unique idempotency, payload, status incl.
+                     blocked, attempts, scheduled_for, locked_at, last_error)
+        event_dependencies (prerequisite edges) · event_configs (per-kind data)
                                 │
 ZONE 3  PARALLEL EXECUTION      ▼
         workers per event_kind: claim batch (SKIP LOCKED) ─▶ dispatch ─▶ write-back
@@ -147,11 +148,14 @@ ZONE 4  HANDLERS                ▼
 |---|---|---|
 | **SchedulerPort** | Fires the orchestrator on a declared cadence; overlapping fires MUST be harmless (lock-guarded) | `pg_cron` schedule (incl. sub-minute intervals) or platform cron |
 | **LockPort** | Singleton guard for the orchestrator tick | `pg_try_advisory_xact_lock(<key>)` in the tick transaction |
-| **QueueStorePort** | Durable queue rows + atomic claim + guarded transitions | `event_queue` table here; pgmq-style queue libraries MAY substitute if the claim/state contract is preserved |
+| **QueueStorePort** | Durable queue rows + atomic claim + guarded transitions + dependency edges | `event_queue` + `event_dependencies` tables here; pgmq-style queue libraries MAY substitute if the claim/state contract is preserved |
+| **ConfigPort** | Runtime per-kind configuration **as data** (action, timeouts, batch, attempts, backoff), read by orchestrator and workers on every tick/claim | `event_configs` table seeded by migration; row updates are audited config changes, not redeploys |
 | **WorkerPort** | Per-kind competing-consumer loops: poll cadence, batch size, timeout | Scheduled worker functions (one per kind) or external pollers |
 | **HandlerPort** | Executes one event payload; returns success/failure + error text | DB function (sync) or HTTP endpoint (async) |
 | **DispatchPort** | Sync in-transaction call vs async fire-and-callback | PL/pgSQL call with `SET LOCAL statement_timeout`; `pg_net.http_post` + completion callback |
 | **ReaperPort** | Returns expired leases to the failure path | Orchestrator step + worker-side timeout capture |
+
+**Library-backed queue mapping (pgmq-style):** where the platform offers a managed queue library (e.g. pgmq), the same design maps as: orchestrator `send` = emission (idempotency MUST be enforced by a ledger/unique check before `send`, since such libraries do not natively enforce idempotency-key uniqueness); worker `read(vt = lease)` = claim (`vt` window plays the lease/`execution-pending` role, `read_ct` tracks attempts); success = `archive`/`delete`; failure/timeout = let `vt` expire for automatic re-visibility, with max-attempts enforced against `read_ct`. The custom-table realization remains the reference when SQL-level observability, custom states, and single-table idempotency are required; the choice MUST be recorded as `ADR-###`.
 
 ---
 
@@ -160,42 +164,82 @@ ZONE 4  HANDLERS                ▼
 ### 5.1 Queue table (normative shape)
 
 ```sql
+create table if not exists event_configs (
+  kind            text primary key,               -- event kind
+  action_type     text not null check (action_type in ('db_function','http_async')),
+  action_target   text not null,                  -- function name OR endpoint slug/URL
+  max_attempts            integer not null default 3,
+  execution_timeout_ms    integer not null default 15000,
+  lease_margin_ms         integer not null default 5000,  -- lease = execution timeout + margin
+  batch_size              integer not null default 10,
+  retry_backoff_base_seconds integer not null default 30,
+  retry_backoff_cap_seconds  integer not null default 3600,
+  constraint event_configs_positive check (
+    max_attempts > 0 and execution_timeout_ms > 0 and batch_size > 0
+    and retry_backoff_base_seconds > 0 and retry_backoff_cap_seconds >= retry_backoff_base_seconds)
+);
+
 create table if not exists event_queue (
   id              uuid primary key default gen_random_uuid(),
-  kind            text        not null,               -- event kind, e.g. 'invoice.remind_due'
+  kind            text        not null references event_configs(kind),  -- event kind
   idempotency_key text        not null,               -- deterministic per logical signal
   payload         jsonb       not null default '{}',  -- handler input (no secrets, §12)
   status          text        not null default 'queued'
-                  check (status in ('queued','running','succeeded','failed','dead_lettered')),
+                  check (status in ('blocked','queued','running','succeeded','failed','dead_lettered')),
   attempts        integer     not null default 0,
   scheduled_for   timestamptz not null default now(), -- next eligible execution (backoff lands here)
   locked_at       timestamptz,                        -- lease start while running
   last_error      text,                               -- bounded, sanitized error summary
   correlation_id  text,                               -- trace joining source rows to executions
+  net_request_id  bigint,                             -- provider async-request id (HTTP_ASYNC traceability)
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now(),
-  constraint event_queue_idem_key unique (idempotency_key)
+  completed_at    timestamptz                         -- terminal transition stamp (succeeded/dead-lettered)
 );
+-- Reference idempotency semantics: uniqueness applies while the signal is active or
+-- successfully completed, so the same logical signal MAY be re-emitted after a terminal
+-- failure / dead-letter (e.g. a manually replayed cycle). A stricter global-unique
+-- variant MAY be declared by ADR when a kind must never re-emit.
+create unique index if not exists event_queue_idem_idx
+  on event_queue (kind, idempotency_key)
+  where status in ('blocked','queued','running','succeeded');
+
+create table if not exists event_dependencies (
+  event_id      uuid not null references event_queue(id) on delete cascade,
+  depends_on_id uuid not null references event_queue(id) on delete restrict,
+  primary key (event_id, depends_on_id),
+  check (event_id <> depends_on_id)
+);
+create index if not exists event_dependencies_depend_on_idx
+  on event_dependencies (depends_on_id);
+
 create index if not exists event_queue_claim_idx
   on event_queue (kind, scheduled_for, created_at)
-  where status in ('queued','failed');
+  where status = 'queued';
+create index if not exists event_queue_blocked_idx
+  on event_queue (created_at) where status = 'blocked';
 create index if not exists event_queue_lease_idx
   on event_queue (locked_at) where status = 'running';
 ```
 
-Rules: the idempotency key MUST be deterministic from the logical signal (e.g. `<kind>:<entity-id>:<qualifier>`) so re-emission after a crash dedupes; payloads MUST NOT contain credentials or secrets (§12); indexes MUST cover the claim predicate per kind (partial index shown; per-kind partial indexes SHOULD be added when kind cardinality is high).
+Rules: the idempotency key MUST be deterministic from the logical signal (e.g. `<kind>:<entity-id>:<qualifier>`) scoped **per kind** so re-emission after a crash dedupes; payloads MUST NOT contain credentials or secrets (§12); indexes MUST cover the claim predicate per kind (partial index shown; per-kind partial indexes SHOULD be added when kind cardinality is high). Per-kind runtime parameters MUST live in `event_configs` rows (seeded by migration, updated as audited data changes) — workers/orchestrator MUST read them at tick/claim time and MUST NOT hardcode timeouts, batch sizes, or attempt budgets in code. Queue/config/dependency tables MUST have row-level security enabled with no public policies (service-role / definer functions only, §12).
 
 ### 5.2 State machine (normative transitions)
 
 | From | To | Trigger | Guard (all MUST hold in one UPDATE) |
 |---|---|---|---|
-| — | `queued` | Orchestrator emission | `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` |
-| `queued`/`failed` | `running` | Worker claim | `status IN ('queued','failed') AND scheduled_for <= now()`; sets `locked_at=now()`, `attempts+=1` |
-| `running` | `succeeded` | Handler success (sync return or async callback) | `status='running'` (idempotent write-back) |
+| — | `queued` | Orchestrator emission with no unresolved prerequisites | `INSERT ... ON CONFLICT (kind, idempotency_key) WHERE status IN ('blocked','queued','running','succeeded') DO NOTHING` |
+| — | `blocked` | Orchestrator emission with prerequisite(s) not yet succeeded | inserts dependency edges in `event_dependencies` in the same transaction; `attempts` stays 0 |
+| `blocked` | `queued` | Readiness evaluator: **all** predecessors `succeeded` | no dependency row points at a non-`succeeded` predecessor |
+| `blocked` | `dead_lettered` | Readiness evaluator: any predecessor `dead_lettered` | `last_error='prerequisite_failed'`; terminal cascade, audited |
+| `queued` | `running` | Worker claim | `status='queued' AND scheduled_for <= now()`; sets `locked_at=now()`, `attempts+=1` |
+| `running` | `succeeded` | Handler success (sync return or async callback) | `status='running'` (idempotent write-back); sets `completed_at=now()` |
 | `running` | `failed` | Handler error/timeout (captured per row) | `status='running'`; records bounded `last_error` |
-| `failed` | `queued` | Retry evaluator when `scheduled_for <= now()` and `attempts < max_attempts` | backoff delay applied at failure time |
-| `failed` | `dead_lettered` | `attempts >= max_attempts` | terminal; inspect/replay only (§8) |
-| `running` | `failed` | Reaper: `locked_at < now() - lease_timeout` | error `lease_expired`; then retry rules apply |
+| `failed` | `queued` | Retry evaluator (orchestrator): `attempts < max_attempts` | evaluator sets `scheduled_for = now() + delay(attempts)` (capped exponential + jitter, §8) — `failed` rows are NOT directly claimable |
+| `failed` | `dead_lettered` | Retry evaluator: `attempts >= max_attempts` | terminal; sets `completed_at`; inspect/replay only (§8) |
+| `running` | `failed` | Reaper: `locked_at < now() - (execution_timeout_ms + lease_margin_ms)` | error `lease_expired`; then retry rules apply (evaluator requeues or dead-letters) |
+
+**Prerequisite semantics (normative):** dependencies form a partial order (DAG), not a global sequence — unrelated kinds/branches run in parallel. A `blocked` event MUST NOT be claimed, MUST NOT burn attempts, and MUST NOT be reaped (no lease exists); waiting is *deferred*, never *failed*. Join semantics default to ALL predecessors succeeded. Cycles MUST be impossible by construction: a dependency edge MAY only point at an already-existing event row (earlier `created_at`), and self-dependencies are forbidden by check constraint. When all predecessors already succeeded at emission time, the event MUST be inserted directly as `queued` (no needless `blocked` transit).
 
 Terminal states (`succeeded`, `dead_lettered`) MUST NOT transition except via the privileged replay operation (§8), which MUST be an audited, explicit action. Every transition MUST be a single guarded `UPDATE` (optimistic concurrency by status predicate) — read-modify-write in application code is forbidden.
 
@@ -206,11 +250,12 @@ Terminal states (`succeeded`, `dead_lettered`) MUST NOT transition except via th
 The orchestrator is the **only** emitter. Its tick MUST execute, in one transaction where the platform allows:
 
 1. **Acquire** `pg_try_advisory_xact_lock(<orchestrator-key>)`; if not acquired, exit immediately (another tick is running). Overlap MUST be impossible even across manual invocations and multiple hosts sharing the database.
-2. **Reap** stale `running` rows past their per-kind lease (`locked_at < now() - lease_timeout`) → `failed` with `last_error='lease_expired'` (§5.2).
-3. **Evaluate retries** — rows in `failed` whose `scheduled_for` has arrived become claimable; rows at max attempts become `dead_lettered` (§8).
-4. **Scan** source/domain tables with read-only trigger predicates (indexed conditions only; predicate scans MUST be bounded and sargable).
-5. **Emit** one deduplicated signal per newly matching condition via `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`; emit counts MUST be logged.
-6. **Release** by transaction commit (xact lock auto-releases).
+2. **Reap** stale `running` rows past their per-kind lease (`locked_at < now() - (execution_timeout_ms + lease_margin_ms)` from `event_configs`) → `failed` with `last_error='lease_expired'` (§5.2). `blocked` rows are never reaped.
+3. **Evaluate readiness** — `blocked` rows whose predecessors all `succeeded` → `queued`; any predecessor `dead_lettered` → cascade to `dead_lettered` (`prerequisite_failed`) (§5.2).
+4. **Evaluate retries** — `failed` rows: at max attempts → `dead_lettered`; otherwise → `queued` with `scheduled_for = now() + delay(attempts)` (capped exponential + jitter computed by the evaluator, §8). Evaluator-requeued rows claim only once `scheduled_for` arrives.
+5. **Scan** source/domain tables with read-only trigger predicates (indexed conditions only; predicate scans MUST be bounded and sargable).
+6. **Emit** one deduplicated signal per newly matching condition via `INSERT ... ON CONFLICT (kind, idempotency_key) WHERE status IN ('blocked','queued','running','succeeded') DO NOTHING RETURNING id`, recording prerequisite edges in `event_dependencies` in the same transaction when the kind declares prerequisites; emit counts MUST be logged.
+7. **Release** by transaction commit (xact lock auto-releases).
 
 The tick cadence MUST be declared per deployment (sub-minute intervals where supported; the point is a bounded, documented freshness SLA, not a magic number). Orchestrator duration MUST stay well under the tick interval; a tick that regularly exceeds it MUST be treated as a `STAGE-600` finding, not silently overlapped.
 
@@ -226,7 +271,7 @@ update event_queue q
 set status = 'running', locked_at = now(), attempts = q.attempts + 1, updated_at = now()
 where q.id in (
   select id from event_queue
-  where kind = $1 and status in ('queued','failed') and scheduled_for <= now()
+  where kind = $1 and status = 'queued' and scheduled_for <= now()
   order by scheduled_for, created_at
   for update skip locked
   limit $2            -- batch size for this kind
@@ -235,14 +280,14 @@ returning q.*;
 ```
 
 * Workers for the same kind MAY run concurrently in any number; claims MUST be disjoint by construction (test §11).
-* Each kind MUST declare: poll cadence, batch size, execution timeout, lease timeout (≥ timeout + margin), max attempts, backoff base/cap — recorded in `STAGE-400` as the **worker configuration table**.
+* Each kind's parameters (poll cadence is scheduler-side; batch size, execution timeout, lease margin, max attempts, backoff base/cap) MUST live in its `event_configs` row and be read at claim time — recorded in `STAGE-400` as seeded config rows, never hardcoded in worker code. `blocked` rows MUST never match the claim predicate regardless of `scheduled_for`.
 
 ### 7.2 Dispatch modes
 
 | Mode | Mechanics (normative requirements) |
 |---|---|
 | **DB_FUNC** (synchronous, in-database) | Handler runs inside the worker transaction (or a per-row subtransaction/`BEGIN…EXCEPTION` block) so one row's failure never rolls back siblings. `SET LOCAL statement_timeout` MUST bound each call. Exceptions MUST be captured per row (`SQLERRM` sanitized into `last_error`), never abort the batch. |
-| **HTTP_ASYNC** (external, fire-and-callback) | Worker POSTs the payload via the async HTTP port (e.g. `pg_net.http_post`) with a correlation id and a signed completion callback. The callback transitions `running → succeeded/failed` behind the §5.2 guard; duplicate/late callbacks MUST be harmless no-ops. Lost callbacks are covered by the reaper (lease expiry), so HTTP_ASYNC MUST still set a finite lease. Callbacks MUST be authenticated (shared secret/HMAC verified server-side in the callback function). |
+| **HTTP_ASYNC** (external, fire-and-callback) | Worker POSTs the payload via the async HTTP port (e.g. `pg_net.http_post`) with a correlation id and a signed completion callback. The worker MUST persist the provider request id (`net_request_id`) on the row at dispatch. The callback transitions `running → succeeded/failed` behind the §5.2 guard; duplicate/late callbacks MUST be harmless no-ops. Lost callbacks are covered by the reaper (lease expiry), so HTTP_ASYNC MUST still set a finite lease. Callbacks MUST be authenticated (shared secret/HMAC verified server-side in the callback function). |
 | **APP_WORKER** (external poller) | An application process claims via the same guarded claim (direct/session connection; §3.3 pooling caveat) and writes back transitions through guarded updates. Worker code MUST NOT hold long transactions open across network calls. |
 
 ### 7.3 Completion write-back
@@ -253,12 +298,13 @@ Every dispatch path MUST end in exactly one guarded transition (`succeeded` or `
 
 ## 8. RETRY, REAPER, DEAD-LETTER & RETENTION
 
-* **Backoff**: after failure #n, `scheduled_for = now() + min(cap, base * 2^n) + jitter`, jitter drawn uniformly from `[0, delay]` (full jitter) or `[0, delay/2]` (equal jitter); base/cap/jitter mode are per-kind configuration in `STAGE-400`.
-* **Max attempts**: `attempts >= max_attempts` at failure time ⇒ `dead_lettered` (terminal). Poison messages (deterministically failing payloads) MUST land here, never loop forever.
-* **Reaper**: the §6 step 2 rule is normative — expiry is measured from `locked_at` against the kind's lease, and reaped rows re-enter the normal failure path (backoff or DLQ), counting the crashed attempt.
-* **Dead-letter operations**: operators/inspectors MUST be able to list DLQ rows by kind/error, and replay MUST be an explicit privileged operation that resets a row to `queued` with `attempts=0`, a fresh `scheduled_for`, and an audit note (who/when/why in `last_error` or a companion audit column). Silent auto-replay is forbidden.
-* **Retention**: `succeeded` rows SHOULD be archived then purged on a declared schedule (archive table or queue-library archive); `dead_lettered` rows MUST be retained until inspected/replayed or an explicit retention policy expires them. Retention jobs MUST themselves be idempotent and bounded.
-* **Observability (minimum)**: per-kind gauges — queue depth by status, oldest queued age, failure rate, DLQ count, reap count, emit duplicates suppressed. "The queue is growing" MUST be alertable before it is pageable.
+* **Backoff**: the retry evaluator (§6 step 4) computes the delay at evaluation time from the row's `attempts` and the kind's `event_configs` row: `delay = min(cap, base * 2^(attempts-1)) + jitter`, jitter drawn uniformly from `[0, delay]` (full jitter) or `[0, delay/2]` (equal jitter); it then sets `scheduled_for = now() + delay` as it returns the row to `queued`. Rows in `failed` are never claimable directly.
+* **Prerequisites**: `blocked` rows wait without burning attempts or leases (§5.2). A predecessor stuck `running`/`failed`-retrying keeps dependents blocked (deferred, observable via blocked-depth gauges); a `dead_lettered` predecessor cascades dependents to `dead_lettered` with `last_error='prerequisite_failed'` in the same readiness evaluation — dependents MUST NOT execute against a prerequisite that will never succeed.
+* **Max attempts**: `attempts >= max_attempts` at evaluator time ⇒ `dead_lettered` (terminal, `completed_at` stamped). Poison messages (deterministically failing payloads) MUST land here, never loop forever.
+* **Reaper**: the §6 step 2 rule is normative — expiry is measured from `locked_at` against the kind's lease (`execution_timeout_ms + lease_margin_ms` from `event_configs`), and reaped rows re-enter the normal failure path (evaluator backoff or DLQ), counting the crashed attempt. `blocked` rows have no lease and MUST NOT be reaped.
+* **Dead-letter operations**: operators/inspectors MUST be able to list DLQ rows by kind/error, and replay MUST be an explicit privileged operation that resets a row to `queued` with `attempts=0`, a fresh `scheduled_for`, and an audit note (who/when/why in `last_error` or a companion audit column). Replay of a prerequisite that unblocks dependents MUST re-run readiness evaluation. Silent auto-replay is forbidden.
+* **Retention**: `succeeded` rows SHOULD be archived then purged in small batches on a declared schedule (archive table or queue-library archive) — high-frequency status updates generate dead tuples, so bounded batch deletes (and time partitioning at scale) keep autovacuum/index scans healthy; `dead_lettered` rows MUST be retained until inspected/replayed or an explicit retention policy expires them. Retention jobs MUST themselves be idempotent and bounded.
+* **Observability (minimum)**: per-kind gauges — queue depth by status (including `blocked`), oldest queued/blocked age, failure rate, DLQ count, reap count, emit duplicates suppressed. "The queue is growing" MUST be alertable before it is pageable.
 
 ---
 
@@ -402,7 +448,7 @@ Each stage MUST follow this structure:
 
 **`STAGE-400` — ENGINE_ARCHITECTURE**
 * Record the `SPEC-SNAPSHOT`, platform/extension inventory, and any substitution `ADR-###`.
-* Document the queue schema (§5.1) with indexes, the state machine (§5.2), the orchestrator predicate set (§6), and the per-kind worker configuration table (cadence, batch, timeouts, lease, max attempts, backoff base/cap/jitter, dispatch mode).
+* Document the queue/config/dependency schema (§5.1) with indexes, the state machine incl. `blocked` prerequisites (§5.2), the orchestrator predicate set (§6), and the per-kind `event_configs` seed rows (action type/target, batch, timeouts, lease margin, max attempts, backoff base/cap, dispatch mode) — configuration as runtime data, never code constants.
 * For `REFACTOR`, STAGE-400 is the §9 migration plan: inventory, characterization baseline, per-kind map, parity gates.
 
 **`STAGE-500` — LEAN_THROUGHPUT_HYPOTHESIS**
@@ -410,7 +456,7 @@ Each stage MUST follow this structure:
 * Map ≥3 hypotheses with thresholds, methods, and pivots — e.g. claim throughput at target batch sizes, orchestrator tick p95 < interval, SKIP LOCKED contention latency. Each MUST have an ID (`EVT-###`), threshold, method, fallback.
 
 **`STAGE-600` — BUILD_MEASURE_SIMULATION**
-* Execute simulations/tests: concurrent claims disjointness, duplicate-emission suppression under repeated ticks, worker-crash ⇒ reaper recovery, poison payload ⇒ DLQ within max attempts, callback loss ⇒ lease recovery.
+* Execute simulations/tests: concurrent claims disjointness, duplicate-emission suppression under repeated ticks, worker-crash ⇒ reaper recovery, poison payload ⇒ DLQ within max attempts, callback loss ⇒ lease recovery, prerequisite promotion (`blocked → queued` only after predecessor success), prerequisite-failure cascade to DLQ, and blocked rows never burning attempts or being reaped.
 * Output `PERSEVERE`, `PIVOT`, or `BURNOUT-000` with evidence; pivots become `ADR-###` entries.
 
 **`STAGE-700` — FULL_ENGINE_DELIVERY**
@@ -439,7 +485,7 @@ test -n "$DATABASE_URL" && echo "database deploy credential present"   # name on
 
 * Write code via the GitHub API; create the repo with `gh repo create` if absent; MUST NOT store generated engines inside this skill's repository.
 * `.github/workflows/deploy.yml` MUST: trigger on `push` to `main` + `workflow_dispatch` (deploy only); set `permissions: contents: read`, `concurrency` on the deploy ref, `timeout-minutes: 20`; run lint/tests (SQL lint + pgTAP/assertion suite + concurrency harness where feasible), then apply migrations with the pinned tooling and run a post-deploy smoke check (orchestrator tick acquires lock, claim returns empty on an idle queue).
-* Migrations MUST be idempotent and forward-only in CI; production schema changes MUST NOT be applied by hand from a dev shell.
+* Migrations MUST be idempotent and forward-only in CI; production schema changes MUST NOT be applied by hand from a dev shell. Scheduler registration MUST be idempotent (unschedule any existing job of the same name before scheduling). Queue/config/dependency tables MUST enable row-level security with no public policies; orchestrator/worker functions SHOULD run as dedicated definer/service roles with a pinned `search_path`, never as table-owner-by-default broad grants.
 
 ### Secret handling
 
@@ -465,6 +511,7 @@ test -n "$DATABASE_URL" && echo "database deploy credential present"   # name on
 10. **Secrets discipline**: §12 rules are absolute; migrations are applied by CI, production credentials are provisioned by CI, never from a dev shell.
 11. **Quota re-verification**: before `STAGE-500`, the engine MUST check the declared platform's current limits and record the date.
 12. **Refactor discipline**: `REFACTOR` MUST follow R1–R5 (§9) — characterize before migrating, migrate one kind per reversible change, maintain exactly one emitter per kind during cutover, and prove parity before retiring any legacy loop.
+13. **Prerequisites are first-class**: cross-event dependencies MUST be modeled as dependency edges with `blocked` semantics (§5.2) — never as handler-side polling, attempt-burning waits, or global sequencing that serializes unrelated kinds.
 
 ### Terminal Integrity Checklist
 
@@ -473,10 +520,11 @@ Before emitting `STAGE-999`, the engine MUST verify:
 - [ ] All seven stages (`STAGE-100` → `STAGE-700`) present, each with a `## Normative Statements (RFC 2119)` block and uniquely identified, verifiable requirements.
 - [ ] `SPEC-SNAPSHOT` recorded (URLs, UTC, HTTP status, SHA-256) or honestly `UNVERIFIED`; platform/extension inventory recorded with pooling mode.
 - [ ] Orchestrator is single-flight (advisory xact lock) — proven by a concurrent-tick test with zero duplicate emissions.
-- [ ] Queue schema matches §5.1 (unique idempotency key, status check, claim + lease indexes); payloads contain no secrets.
+- [ ] Queue schema matches §5.1 (per-kind partial-unique idempotency or declared global variant, status check incl. `blocked`, claim + lease + blocked indexes); payloads contain no secrets; queue/config/dependency tables are RLS-locked with no public policies.
 - [ ] State machine transitions (§5.2) are the only transitions; terminal states immutable except audited replay.
+- [ ] Prerequisites proven: `blocked → queued` only after all predecessors succeed; predecessor DLQ cascades `prerequisite_failed`; blocked rows burn no attempts and are never reaped/claimed.
 - [ ] Claims are atomic and disjoint (`SKIP LOCKED` + lease/attempt in-tx) — proven by a parallel-claim test.
-- [ ] Per-kind worker configuration table complete (cadence, batch, timeouts, lease, max attempts, backoff, dispatch mode).
+- [ ] Per-kind configuration lives in seeded `event_configs` rows (action, batch, timeouts, lease margin, max attempts, backoff, dispatch mode) read at tick/claim time — no hardcoded budgets in code; scheduler registration idempotent.
 - [ ] Dispatch modes correct: DB_FUNC per-row isolation + `SET LOCAL statement_timeout`; HTTP_ASYNC callbacks authenticated + idempotent + reaper-covered; APP_WORKER pooling-safe.
 - [ ] Reaper, retry evaluator, DLQ, and retention jobs implemented and tested (crash injection, poison message, callback loss).
 - [ ] Observability minimum present (depth by status, oldest age, failure/DLQ/reap counts).
