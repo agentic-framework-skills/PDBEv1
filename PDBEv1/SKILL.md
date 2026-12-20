@@ -28,6 +28,7 @@ Use this skill when you want to:
 - [7. WORKER CLAIM, DISPATCH & COMPLETION](#7-worker-claim-dispatch--completion)
 - [8. RETRY, REAPER, DEAD-LETTER & RETENTION](#8-retry-reaper-dead-letter--retention)
 - [9. COMMAND HANDLING PROTOCOL](#9-command-handling-protocol)
+  - [REFACTOR protocol (normative)](#refactor-protocol-normative)
 - [10. TERMINAL CODES & STOPPING CONDITIONS](#10-terminal-codes--stopping-conditions)
 - [11. POST-INIT STAGE PIPELINE & OUTPUT SCHEMAS](#11-post-init-stage-pipeline--output-schemas)
 - [12. DELIVERY, AUTHENTICATION & CI PROTOCOL](#12-delivery-authentication--ci-protocol)
@@ -292,13 +293,34 @@ When received (any time, read-only):
 
 ### Command: `REFACTOR [scope]`
 
-When received: migrate existing cron jobs/polling loops/webhook retry logic onto this engine incrementally:
+When received: migrate existing cron jobs, polling loops, and webhook/retry logic onto this engine under the normative refactor protocol below. `REFACTOR` MAY take a scope (one kind, one scheduler, one subsystem); without a scope it inventories the whole automation surface and proposes the migration order. After the plan is locked (step R3), execution is autonomous with the same zero-interactivity discipline as `INIT`.
 
-1. **Inventory** existing schedules, loops, and retry hacks; map each to an event kind + trigger predicate.
-2. **Characterize**: capture current observable behavior (rows produced, side effects) as fixtures before migrating.
-3. **Migrate per kind**: introduce queue + state machine, move emission into the orchestrator, move execution into workers — one kind per reversible change.
-4. **Prove parity**: emission counts, dedup behavior, claim disjointness, retry/DLQ outcomes match the baseline (or an `ADR-###` records an intentional improvement).
-5. **Retire** the old loops only after parity passes for that kind. Big-bang cutover is forbidden.
+#### REFACTOR protocol (normative)
+
+* **R1 — Inventory.** Enumerate every existing schedule, polling loop, trigger, and retry hack. For each, record: current trigger condition, observable effects/side effects, failure handling today, and the target event kind + trigger predicate (§5–§6). ALSO record the fitness verdict (see Adoption fitness below): kinds that are single trivial queries or already served well by an external broker SHOULD stay put and be excluded by `ADR-###` rather than forced onto the engine.
+* **R2 — Characterize.** Capture current observable behavior BEFORE touching code: golden fixtures per kind (source rows → expected signals/effects), duplicate-suppression expectations, auth boundaries, and failure/retry outcomes. A kind without a characterization baseline MUST NOT be migrated; write the baseline first.
+* **R3 — Plan & lock.** Emit the per-kind migration map: orchestrator predicates, worker configs (§7.1), dispatch modes, idempotency keys, retention. Record platform/extension substitutions as `ADR-###`. This plan confirmation is the `REFACTOR` lock; afterwards questioning ceases.
+* **R4 — Migrate incrementally.** One kind per reversible change: introduce queue + state machine, move emission into the orchestrator, move execution into workers, keep the old loop disabled-or-removed for that kind only after R5. A shadow period MAY run the new orchestrator in emit-count-only mode (signals computed, not enqueued) to compare against legacy behavior before cutover. During cutover there MUST be exactly one emitter per kind at any instant — the old scheduler MUST be disabled before (or atomically with) enabling the new one; dual emission MAY rely on idempotency keys as a safety net but MUST NOT be the designed mechanism.
+* **R5 — Parity & retire.** Prove parity per kind (§8.2 gates), regenerate any specs/runbooks, then retire the old loop for that kind. Kinds failing parity MUST roll back to the legacy path (re-enable old scheduler, disable new emission for the kind) and record the failure mode before any retry.
+
+#### Parity gates (normative)
+
+For every migrated kind, the following MUST match the R2 baseline (or an `ADR-###` records an intentional improvement with updated fixtures):
+
+* emission set and counts (same logical signals, duplicates suppressed by idempotency key);
+* claim disjointness under concurrency (no double execution);
+* retry/DLQ outcomes (backoff schedule shape, max-attempts bound, poison-message parking);
+* handler effects (rows written, HTTP calls made, callbacks consumed) and error surfacing (statuses/envelopes where an API surface exists);
+* recovery (worker crash ⇒ lease expiry ⇒ reaper path ⇒ eventual success or DLQ).
+
+Migration MUST be reversible per kind: each kind's change is one commit/PR; rollback = revert that change and re-enable the legacy loop for the kind.
+
+#### Adoption fitness (state honestly, never force)
+
+* **Ideal fit**: many schedules/loops to govern; duplicate side effects have bitten before; auditability of emissions/executions is required; mixed sync/async handlers; retention/DLQ operations needed.
+* **Skip/defer**: one trivial periodic query; a throwaway prototype; an external broker/queue already providing these guarantees well; a platform lacking the required extensions *and* documented alternatives. `AUDIT` MUST say so instead of recommending `REFACTOR`.
+
+`STAGE-400` for a `REFACTOR` run is the R3 plan; `STAGE-600` additionally executes the parity gates above.
 
 ---
 
@@ -442,6 +464,7 @@ test -n "$DATABASE_URL" && echo "database deploy credential present"   # name on
 9. **RFC 2119 Compliance**: every stage MUST include a normative block; every requirement MUST use capitalized key words, a unique ID, and a verification line.
 10. **Secrets discipline**: §12 rules are absolute; migrations are applied by CI, production credentials are provisioned by CI, never from a dev shell.
 11. **Quota re-verification**: before `STAGE-500`, the engine MUST check the declared platform's current limits and record the date.
+12. **Refactor discipline**: `REFACTOR` MUST follow R1–R5 (§9) — characterize before migrating, migrate one kind per reversible change, maintain exactly one emitter per kind during cutover, and prove parity before retiring any legacy loop.
 
 ### Terminal Integrity Checklist
 
