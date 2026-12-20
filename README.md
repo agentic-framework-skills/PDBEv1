@@ -50,7 +50,7 @@ ZONE 1  ORCHESTRATION (single-flight)
         scheduler tick → advisory lock → reap stale → evaluate retries
                       → scan predicates → emit deduplicated signals
 ZONE 2  QUEUE & STATE MACHINE
-        queued → running → succeeded | failed → (backoff) queued | dead-lettered
+        blocked → queued → running → succeeded | failed → (backoff) queued | dead-lettered
 ZONE 3  PARALLEL EXECUTION (competing workers)
         claim batch (FOR UPDATE SKIP LOCKED) → dispatch → guarded write-back
 ZONE 4  HANDLERS
@@ -67,7 +67,13 @@ Non-negotiable invariants:
   `locked_at` and incrementing `attempts` in the claim transaction; parallelism is safe by
   construction (and proven by test).
 - **Bounded everything** — per-kind batch size, execution/statement timeouts, lease timeout,
-  max attempts, and backoff (base/cap/jitter) are declared configuration, never defaults-by-accident.
+  max attempts, and backoff (base/cap/jitter) are runtime configuration rows (`event_configs`),
+  never hardcoded in worker code.
+- **Prerequisites are signals, not polling** — an event that must wait (e.g. work that may only
+  run after another event succeeds) is emitted `blocked` with dependency edges; the orchestrator
+  promotes it to `queued` only when every predecessor succeeded, cascades it to the dead-letter
+  state if a predecessor permanently fails, and never burns attempts or leases while waiting.
+  Dependencies form a partial order — unrelated kinds still run in parallel.
 - **Fail isolated** — one row's failure is captured per row and never aborts its batch.
 - **Recovery by design** — crashed workers' leases expire into the reaper; exhausted messages
   park in the dead-letter state for audited, manual replay; terminal rows are archived/purged
@@ -147,9 +153,9 @@ and terminates with either `STAGE-999: SUCCESS_DELIVERY` or
 | `STAGE-100` | Event kinds, trigger predicates, handler effects, platform verdict. |
 | `STAGE-200` | 5W2H automation matrix with the database budget envelope. |
 | `STAGE-300` | Vision/mission and durability principles as normative requirements. |
-| `STAGE-400` | Queue schema, state machine, orchestrator predicates, per-kind worker configs. |
+| `STAGE-400` | Queue/config/dependency schema, state machine incl. prerequisites, orchestrator predicates, per-kind config rows. |
 | `STAGE-500` | Throughput/contention/tick-duration hypotheses with numeric thresholds. |
-| `STAGE-600` | Simulations: concurrent claims, duplicate suppression, crash→reap, poison→DLQ. |
+| `STAGE-600` | Simulations: concurrent claims, duplicate suppression, crash→reap, poison→DLQ, prerequisite promotion/cascade. |
 | `STAGE-700` | Full delivery: migrations, functions, workers, tests, CI, DLQ/retention runbooks. |
 
 For `REFACTOR`, the same stages run in migration mode: inventory → characterization baseline →
