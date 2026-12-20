@@ -87,6 +87,27 @@ verify extension availability at `INIT`, never assume it.
 
 ---
 
+## Architecture diagram
+
+```text
+ pg_cron tick (single main loop, advisory-lock guarded)
+        │
+        ▼
+ ┌──────────────────────────────────────────────────────────────┐
+ │ ORCHESTRATOR: reap stale ─▶ readiness ─▶ retries ─▶ emit     │
+ │  (deduplicated signals; blocked until prerequisites succeed) │
+ └──────────────────────────────────────────────────────────────┘
+        │  event_queue + event_dependencies + event_configs
+        ▼
+ EXECUTIONERS (per kind, parallel): SKIP LOCKED claim ─▶ dispatch
+        ├─ PL/pgSQL function (per-row isolation, statement timeout)
+        └─ Edge Function via pg_net ─▶ completion callback/RPC
+        │
+   failed → backoff evaluator → queued | dead-letter (DLQ + replay)
+```
+
+---
+
 ## Requirements
 
 - Any agent capable of loading a system prompt (or the `skills` CLI).
