@@ -1,6 +1,6 @@
-# DBEv1
+# PDBEv1
 
-**AUTONOMOUS DATABASE EVENT ENGINE** — an agent-agnostic skill that turns a single sentence
+**AUTONOMOUS POSTGRES DATABASE EVENT ENGINE** — an agent-agnostic skill that turns a single sentence
 (`WHAT <sentence>`) into a complete, durable **database-backed event engine** inside PostgreSQL:
 a single-flight orchestrator loop, a deduplicated queue with an explicit state machine, parallel
 competing workers, bounded retries with a dead-letter path — no external broker required.
@@ -9,7 +9,7 @@ It also ships **`AUDIT`** and **`REFACTOR`** commands so existing cron jobs, pol
 ad-hoc retry hacks can be measured and migrated onto the pattern incrementally, with parity
 proven per event kind.
 
-The skill is a self-contained system prompt in [`DBEv1/SKILL.md`](DBEv1/SKILL.md). It can be
+The skill is a self-contained system prompt in [`PDBEv1/SKILL.md`](PDBEv1/SKILL.md). It can be
 loaded by any agent that supports system prompts — and ships first-class integration with the
 [`skills`](https://github.com/vercel-labs/skills) CLI (`npx skills`).
 
@@ -95,21 +95,21 @@ verify extension availability at `INIT`, never assume it.
 ### One-shot (no install)
 
 ```bash
-npx skills use agentic-framework-skills/DBEv1
+npx skills use agentic-framework-skills/PDBEv1
 ```
 
 ### Add to a project or agent
 
 ```bash
 # Project-level
-npx skills add agentic-framework-skills/DBEv1
+npx skills add agentic-framework-skills/PDBEv1
 # Global / across agents
-npx skills add agentic-framework-skills/DBEv1 -g --all
+npx skills add agentic-framework-skills/PDBEv1 -g --all
 ```
 
 ### Or load directly
 
-Drop the contents of [`DBEv1/SKILL.md`](DBEv1/SKILL.md) as the system prompt for your agent.
+Drop the contents of [`PDBEv1/SKILL.md`](PDBEv1/SKILL.md) as the system prompt for your agent.
 
 ---
 
@@ -156,7 +156,7 @@ per-kind plan → incremental migration → parity verification.
 ## Repository layout
 
 ```text
-DBEv1/               # skill folder
+PDBEv1/               # skill folder
   SKILL.md           # the system prompt (do not edit unless evolving the skill)
 README.md            # this file (you are here)
 LICENSE              # MIT
@@ -200,5 +200,5 @@ Developed by **Jean Machuca** — [GitHub @jeanmachuca](https://github.com/jeanm
 
 ## License
 
-The **DBEv1 skill itself is MIT-licensed**. Generated engines declare their own licenses in their
+The **PDBEv1 skill itself is MIT-licensed**. Generated engines declare their own licenses in their
 repositories (organization default: MIT).
