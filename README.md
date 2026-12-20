@@ -31,7 +31,11 @@ loaded by any agent that supports system prompts — and ships first-class integ
    Burnout reason codes: `DUPLICATE_EXECUTION`, `LOCK_STARVATION`, `POISON_MESSAGE_LOOP`.
 
 3. For existing setups: **`AUDIT [scope]`** assesses orchestration/queue/workers/recovery, and
-   **`REFACTOR [scope]`** migrates kind-by-kind behind characterization tests.
+   **`REFACTOR [scope]`** migrates kind-by-kind behind characterization tests: inventory →
+   characterize current behavior → lock the per-kind plan → migrate one reversible change per
+   kind (exactly one emitter per kind during cutover) → prove parity (emissions, dedup, claim
+   disjointness, retry/DLQ outcomes) → retire the legacy loop. Kinds that don't fit staying on
+   their current mechanism are recorded as excluded by ADR, not forced onto the engine.
 
 Because the skill usually runs without a persistent disk, it writes the resulting codebase
 **directly to a GitHub repository via the GitHub API**; migrations are applied by CI, never by
